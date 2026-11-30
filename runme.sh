@@ -9,6 +9,7 @@ vcsh clone https://github.com/BenGardiner/bin-dotfiles.git
 vcsh clone https://github.com/BenGardiner/gdb-dotfiles.git
 vcsh clone https://github.com/BenGardiner/r2-dotfiles.git
 vcsh clone https://github.com/BenGardiner/vim-dotfiles.git
+vcsh clone https://github.com/BenGardiner/llm-dotfiles.git
 cd ~/.vim/
 ./get-vundle 
 ./update-vundle 
