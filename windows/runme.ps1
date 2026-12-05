@@ -1,31 +1,73 @@
-<#
+﻿<#
 .SYNOPSIS
     Windows bootstrap script — full development toolchain setup.
 .DESCRIPTION
     7-phase idempotent bootstrap for Strix Halo (Ryzen AI MAX+ 395):
       Phase 1  ─ Install core CLI via winget
       Phase 1.5 ─ Oh-My-Posh prompt setup (onehalf.minimal)
-      Phase 2  ─ Install Miniconda3 (py313)
+      Phase 2  ─ Install Miniconda3
       Phase 3  ─ Install Python tools (ruff, pre-commit, mypy, pylint, black)
       Phase 4  ─ Deploy vcsh.ps1 (list, init, clone, status, commit, push)
       Phase 5  ─ Docker via WSL2 (uninstall native Docker Desktop → WSL2 Engine)
       Phase 6  ─ Final verification checklist
+.PARAMETER SkipWslDocker
+    Skip Phase 5 (WSL2/Docker). Use when a reboot is pending or WSL is
+    managed separately; Phase 5 can be run later from an elevated shell.
 .NOTES
     - Idempotent: every step checks existence before acting.
     - No Go installation, no conda env creation, no ~/src/ repo cloning.
+    - Non-interactive: safe to run over SSH — nothing prompts. Optional
+      packages (Rust, Node.js) always install; see README.
+    - Run from a desktop session when possible. Machine-scope MSI
+      packages (GitHub CLI, Node.js, WiX) fail over SSH with error
+      1601 and fail unelevated with 1603; if Phase 1 reports failures
+      for them, run install_msi_elevated.ps1 from an elevated shell
+      afterwards (see README, "MSI packages and elevation").
+    - Lessons from the first live run (NFORM, 2026-12-04/05) are marked
+      with "FIELD FIX" comments.
 #>
+[CmdletBinding()]
+param(
+    [switch]$SkipWslDocker
+)
 
 $ErrorActionPreference = "Stop"
+
+# FIELD FIX: keep a transcript — the first live run had to be diagnosed
+# from ad-hoc redirected logs.
+try {
+    $transcriptPath = Join-Path $HOME ("bootstrap-run-{0}.log" -f (Get-Date -Format "yyyyMMdd-HHmmss"))
+    Start-Transcript -Path $transcriptPath -ErrorAction SilentlyContinue | Out-Null
+} catch { }
+
 Write-Host ""
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host "  Windows Bootstrap — Strix Halo Setup" -ForegroundColor Cyan
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host ""
 
+# FIELD FIX: winget installs update the machine/user PATH in the
+# registry, but the session that ran the install never sees the new
+# entries — later phases then report false "not found" failures.
+# Rebuild the session PATH from the registry when needed.
+function Update-SessionPath {
+    $machine = [Environment]::GetEnvironmentVariable("Path", "Machine")
+    $user = [Environment]::GetEnvironmentVariable("Path", "User")
+    $env:Path = "$machine;$user"
+}
+
+function Test-IsAdmin {
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+    return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
 # ─────────────────────────────────────────
 # Phase 1: Install core CLI via winget
 # ─────────────────────────────────────────
 Write-Host "[Phase 1] Core CLI tools via winget" -ForegroundColor Cyan
+
+$script:WingetFailures = @()
 
 function Install-WingetPackage {
     param([Parameter(Mandatory = $true)][string]$Id, [string]$Name = "")
@@ -36,11 +78,12 @@ function Install-WingetPackage {
         return
     }
     Write-Host "[INSTALL] $pkgName ($Id)" -ForegroundColor Yellow
-    winget install --id $Id -e --accept-package-agreements --accept-source-agreements --accept-source-agreements 2>&1
+    winget install --id $Id -e --accept-package-agreements --accept-source-agreements 2>&1
     if ($LASTEXITCODE -eq 0) {
         Write-Host "[OK]  $pkgName installed successfully" -ForegroundColor Green
     } else {
         Write-Warning "[WARN] $pkgName installation returned non-zero exit code ($LASTEXITCODE)"
+        $script:WingetFailures += $Id
     }
 }
 
@@ -56,14 +99,21 @@ $packages = @(
     @{ Id = "bcpierce00.unison"; Name = "Unison" }
     @{ Id = "nektos.act"; Name = "Nektos/act" }
     @{ Id = "WiXToolset.WiXCLI"; Name = "WiX Toolset CLI" }
-    @{ Id = "GnuWin32.UnZip"; Name = "UnZip 5.51" }
+    # FIELD FIX: GnuWin32.UnZip removed. Its installer hangs forever on
+    # an invisible prompt in non-interactive sessions (it hung both
+    # NFORM runs and had to be killed). Expand-Archive and uutils
+    # coreutils cover the need.
 )
 
 foreach ($pkg in $packages) {
     Install-WingetPackage -Id $pkg.Id -Name $pkg.Name
 }
 
-# Optional packages (install if detected as desired)
+# Optional packages. FIELD FIX: the original used Read-Host, which
+# blocks forever in a non-interactive (SSH) session, and its
+# "already installed" pre-check matched display names against PATH
+# entries, which can never match. Both tools are wanted on the dev
+# machines, so they install unconditionally (idempotently).
 Write-Host ""
 Write-Host "[Phase 1] Optional packages" -ForegroundColor Cyan
 $optional = @(
@@ -71,18 +121,10 @@ $optional = @(
     @{ Id = "OpenJS.NodeJS.24"; Name = "Node.js 24" }
 )
 foreach ($pkg in $optional) {
-    $alreadyInstalled = $env:Path -split ';' | Where-Object { $_ -match $pkg.Name -or $_.Contains($pkg.Id) }
-    if ($alreadyInstalled) {
-        Write-Host "[SKIP] $pkg.Name already available in PATH" -ForegroundColor DarkGray
-    } else {
-        $answer = Read-Host "[INSTALL] Install $($pkg.Name)? (y/N)"
-        if ($answer -match '^[Yy]') {
-            Install-WingetPackage -Id $pkg.Id -Name $pkg.Name
-        } else {
-            Write-Host "[SKIP] $pkg.Name (skipped by user)" -ForegroundColor DarkGray
-        }
-    }
+    Install-WingetPackage -Id $pkg.Id -Name $pkg.Name
 }
+
+Update-SessionPath
 
 # ─────────────────────────────────────────
 # Phase 1.5: Oh-My-Posh prompt setup
@@ -104,34 +146,48 @@ if (-not $poshVersion) {
     }
 }
 
-# Ensure prompt is in $PROFILE
+# FIELD FIX: profile lines must land in BOTH profile files — the
+# Windows PowerShell 5.1 profile (Documents\WindowsPowerShell) and the
+# PowerShell 7 profile (Documents\PowerShell). Writing only to the
+# hosting shell's $PROFILE left pwsh without the prompt (and vcsh).
+function Add-ProfileLine {
+    param([Parameter(Mandatory = $true)][string]$Line, [Parameter(Mandatory = $true)][string]$Pattern)
+    $documents = [Environment]::GetFolderPath("MyDocuments")
+    $profiles = @(
+        (Join-Path $documents "WindowsPowerShell\Microsoft.PowerShell_profile.ps1"),
+        (Join-Path $documents "PowerShell\Microsoft.PowerShell_profile.ps1")
+    )
+    foreach ($profilePath in $profiles) {
+        $profileDir = Split-Path -Parent $profilePath
+        if (-not (Test-Path $profileDir)) {
+            New-Item -ItemType Directory -Path $profileDir -Force | Out-Null
+        }
+        if (-not (Test-Path $profilePath)) {
+            New-Item -ItemType File -Path $profilePath -Force | Out-Null
+        }
+        if (-not (Select-String -Path $profilePath -SimpleMatch $Pattern -Quiet)) {
+            Add-Content -Path $profilePath -Value "`n$Line"
+            Write-Host "[OK]  Profile line added to $profilePath" -ForegroundColor Green
+        } else {
+            Write-Host "[OK]  Profile line already in $profilePath" -ForegroundColor DarkGray
+        }
+    }
+}
+
 $loadLine = "oh-my-posh init --config 'onehalf.minimal' pwsh | Invoke-Expression"
-$profileDir = Split-Path -Parent $PROFILE
-if (-not (Test-Path $profileDir)) {
-    New-Item -ItemType Directory -Path $profileDir -Force | Out-Null
-}
-if (-not (Test-Path $PROFILE)) {
-    New-Item -ItemType File -Path $PROFILE -Force | Out-Null
-}
-if (-not (Select-String -Path $PROFILE -SimpleMatch "oh-my-posh" -Quiet)) {
-    Add-Content -Path $PROFILE -Value "`n$loadLine"
-    Write-Host "[OK]  Oh-My-Posh prompt added to $PROFILE" -ForegroundColor Green
-} else {
-    Write-Host "[OK]  Oh-My-Posh already configured in $PROFILE" -ForegroundColor DarkGray
-}
+Add-ProfileLine -Line $loadLine -Pattern "oh-my-posh"
 
 # ─────────────────────────────────────────
 # Phase 2: Miniconda3 install
 # ─────────────────────────────────────────
 Write-Host ""
-Write-Host "[Phase 2] Miniconda3 (Python 3.13)" -ForegroundColor Cyan
+Write-Host "[Phase 2] Miniconda3" -ForegroundColor Cyan
 
 $condaPath = Join-Path $HOME "miniconda3"
 if (Test-Path $condaPath) {
     Write-Host "[SKIP] Miniconda3 already installed at $condaPath" -ForegroundColor DarkGray
 } else {
     Write-Host "[INSTALL] Downloading and installing Miniconda3..." -ForegroundColor Yellow
-    $minicondaScript = Join-Path $env:TEMP "miniconda.ps1"
     $minicondaUrl = "https://repo.anaconda.com/miniconda/Miniconda3-latest-Windows-x86_64.exe"
     $minicondaExe = Join-Path $env:TEMP "Miniconda3-latest.exe"
 
@@ -172,25 +228,41 @@ $pythonCmd = if (Get-Command conda -ErrorAction SilentlyContinue) {
 }
 
 if ($pythonCmd) {
-    $pipCmd = if ($pythonCmd -like "python.exe") { $pythonCmd } else { "pip3" }
+    # FIELD FIX (two bugs):
+    # 1. The original set $pipCmd to the conda python.exe and then ran
+    #    `python.exe show/install <tool>` — Python itself, not pip — so
+    #    the tools silently never installed. Drive pip as a module.
+    # 2. pip writes WARNING lines to stderr in normal operation (e.g.
+    #    "Package(s) not found" from `pip show`). Under Windows
+    #    PowerShell 5.1 with $ErrorActionPreference="Stop" that stderr
+    #    becomes a terminating NativeCommandError and killed the first
+    #    NFORM run at the first `pip show`. This phase checks
+    #    $LASTEXITCODE explicitly, so it runs with EAP=Continue.
+    $phase3PrevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $useModulePip = $pythonCmd -like "*python.exe"
+    function Invoke-BootstrapPip {
+        if ($useModulePip) { & $pythonCmd -m pip @args } else { & pip3 @args }
+    }
     Write-Host "[  ] Checking pip..." -ForegroundColor DarkGray
-    & $pipCmd --version
+    Invoke-BootstrapPip --version
     if ($LASTEXITCODE -eq 0) {
         Write-Host "[OK]  pip available" -ForegroundColor Green
         $tools = @("ruff", "pre-commit", "mypy", "pylint", "black")
         foreach ($tool in $tools) {
-            $check = & $pipCmd show $tool 2>$null | Select-String "Name:"
+            $check = Invoke-BootstrapPip show $tool 2>$null | Select-String "Name:"
             if ($check) {
                 Write-Host "[OK]  $tool already installed" -ForegroundColor DarkGray
             } else {
                 Write-Host "[INSTALL] $tool ..." -ForegroundColor Yellow
-                & $pipCmd install $tool
+                Invoke-BootstrapPip install $tool
                 if ($LASTEXITCODE -eq 0) {
                     Write-Host "[OK]  $tool installed" -ForegroundColor Green
                 }
             }
         }
     }
+    $ErrorActionPreference = $phase3PrevEAP
 } else {
     Write-Host "[SKIP] No Python found — install Miniconda3 first (Phase 2)" -ForegroundColor Yellow
 }
@@ -214,13 +286,23 @@ if (Test-Path $vcshSrc) {
     Write-Warning "        Run this script from the bootstrap directory or copy vcsh.ps1 manually."
 }
 
-# Ensure vcsh is sourced in $PROFILE
 $vcshLoadLine = '. "$HOME\.local\bin\vcsh.ps1"'
-if (-not (Select-String -Path $PROFILE -SimpleMatch "vcsh.ps1" -Quiet)) {
-    Add-Content -Path $PROFILE -Value "`n$vcshLoadLine"
-    Write-Host "[OK]  vcsh.ps1 source line added to $PROFILE" -ForegroundColor Green
-} else {
-    Write-Host "[OK]  vcsh.ps1 already in $PROFILE" -ForegroundColor DarkGray
+Add-ProfileLine -Line $vcshLoadLine -Pattern "vcsh.ps1"
+
+# USER DECISION 2026-12-05: llm-dotfiles belongs in the bootstrap.
+# Clone it via the wrapper just deployed (the wrapper skips the clone
+# when the repo already exists). The repo is private, so on a fresh
+# machine this needs working git credentials for GitHub; a failure
+# here warns and the bootstrap continues — clone it by hand later
+# with: vcsh clone https://github.com/BenGardiner/llm-dotfiles.git llm-dotfiles
+if (Test-Path $vcshDst) {
+    . $vcshDst
+    try {
+        vcsh clone https://github.com/BenGardiner/llm-dotfiles.git llm-dotfiles
+    } catch {
+        Write-Warning "[WARN] llm-dotfiles clone failed: $($_.Exception.Message)"
+        Write-Warning "        Check git credentials for GitHub, then run: vcsh clone https://github.com/BenGardiner/llm-dotfiles.git llm-dotfiles"
+    }
 }
 
 # ─────────────────────────────────────────
@@ -229,65 +311,80 @@ if (-not (Select-String -Path $PROFILE -SimpleMatch "vcsh.ps1" -Quiet)) {
 Write-Host ""
 Write-Host "[Phase 5] Docker via WSL2 (Ubuntu 24.04 LTS)" -ForegroundColor Cyan
 
-# Check if native Docker Desktop is installed
-$dockerDesktopInstalled = winget list --id Docker.DockerDesktop -e --accept-source-agreements 2>$null
-if ($dockerDesktopInstalled) {
-    Write-Host "[WARN] Native Docker Desktop is installed. Uninstalling for WSL2 setup..." -ForegroundColor Yellow
-    winget uninstall --id Docker.DockerDesktop --accept-source-agreements 2>&1
-    Write-Host "[OK]  Docker Desktop uninstalled" -ForegroundColor Green
+if ($SkipWslDocker) {
+    Write-Host "[SKIP] Phase 5 skipped (-SkipWslDocker). Re-run without the switch from an elevated shell." -ForegroundColor Yellow
+} elseif (-not (Test-IsAdmin)) {
+    # FIELD FIX: WSL feature changes need elevation; the original ran
+    # them anyway and failed obscurely. Say so up front instead.
+    Write-Host "[SKIP] Phase 5 needs an elevated (admin) shell — WSL changes are system-level." -ForegroundColor Yellow
+    Write-Host "        Re-run from an elevated shell to complete Phase 5." -ForegroundColor Yellow
 } else {
-    Write-Host "[OK]  Docker Desktop not installed (nothing to uninstall)" -ForegroundColor DarkGray
+    # FIELD FIX: the original treated ANY `winget list` output
+    # (including the "not found" table) as "Docker Desktop installed"
+    # and would uninstall a package that was never there. Require a
+    # zero exit code AND the package id in the output.
+    $dockerDesktopList = winget list --id Docker.DockerDesktop -e --accept-source-agreements 2>$null
+    if ($LASTEXITCODE -eq 0 -and ($dockerDesktopList | Select-String -SimpleMatch "Docker.DockerDesktop")) {
+        Write-Host "[WARN] Native Docker Desktop is installed. Uninstalling for WSL2 setup..." -ForegroundColor Yellow
+        winget uninstall --id Docker.DockerDesktop --accept-source-agreements 2>&1
+        Write-Host "[OK]  Docker Desktop uninstalled" -ForegroundColor Green
+    } else {
+        Write-Host "[OK]  Docker Desktop not installed (nothing to uninstall)" -ForegroundColor DarkGray
+    }
+
+    # Ensure WSL2 is enabled. FIELD FIX: the original status test was
+    # malformed (`{ wsl --status 2>&1 -ne $null }` in the checklist and
+    # a localized-string match here); the exit code is the reliable
+    # signal.
+    Write-Host "[  ] Checking WSL2..." -ForegroundColor DarkGray
+    $null = wsl --status 2>&1
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host "[OK]  WSL is available" -ForegroundColor Green
+    } else {
+        Write-Host "[INSTALL] Enabling WSL2 ..." -ForegroundColor Yellow
+        wsl --install 2>&1
+        Write-Host "[OK]  WSL enabled (restart may be required)" -ForegroundColor Green
+    }
+
+    # Ensure Ubuntu 24.04 LTS
+    $ubuntuInstalled = wsl -l -q 2>&1
+    if ($ubuntuInstalled -match "Ubuntu-24.04") {
+        Write-Host "[OK]  Ubuntu 24.04 LTS already installed" -ForegroundColor Green
+    } elseif ($ubuntuInstalled -match "Ubuntu") {
+        Write-Host "[OK]  An Ubuntu distro is installed (version unknown, may need upgrade to 24.04)" -ForegroundColor Yellow
+    } else {
+        Write-Host "[INSTALL] Installing Ubuntu 24.04 LTS ..." -ForegroundColor Yellow
+        wsl --install Ubuntu-24.04 2>&1
+        Write-Host "[OK]  Ubuntu 24.04 LTS installed (first run will create your username)" -ForegroundColor Green
+    }
+
+    # Install Docker Engine inside WSL2
+    Write-Host "[  ] Installing Docker Engine in WSL2..." -ForegroundColor DarkGray
+    wsl -d Ubuntu-24.04 -e bash -c '
+        if command -v docker &>/dev/null; then
+            echo "[OK] Docker already installed in WSL2"
+        else
+            echo "[INSTALL] Installing Docker Engine..."
+            curl -fsSL https://get.docker.com | sh
+            echo "[OK] Docker Engine installed"
+        fi
+    '
+
+    # Add user to docker group
+    wsl -d Ubuntu-24.04 -e bash -c '
+        if id -nG | grep -qw docker; then
+            echo "[OK] User already in docker group"
+        else
+            echo "[INSTALL] Adding user to docker group..."
+            sudo usermod -aG docker $USER
+            echo "[OK] Added to docker group (requires logout/relogin)"
+        fi
+    '
+
+    Write-Host ""
+    Write-Host "[  ] Docker Engine verification (inside WSL2):" -ForegroundColor Cyan
+    wsl -d Ubuntu-24.04 -e bash -c 'docker --version && echo "[OK] Docker works"'
 }
-
-# Ensure WSL2 is enabled
-Write-Host "[  ] Checking WSL2..." -ForegroundColor DarkGray
-$wslAvailable = wsl --status 2>&1
-if ($LASTEXITCODE -eq 0 -or $wslAvailable -match "WSL") {
-    Write-Host "[OK]  WSL is available" -ForegroundColor Green
-} else {
-    Write-Host "[INSTALL] Enabling WSL2 ..." -ForegroundColor Yellow
-    wsl --install 2>&1
-    Write-Host "[OK]  WSL enabled (restart may be required)" -ForegroundColor Green
-}
-
-# Ensure Ubuntu 24.04 LTS
-$ubuntuInstalled = wsl -l -q 2>&1
-if ($ubuntuInstalled -match "Ubuntu-24.04") {
-    Write-Host "[OK]  Ubuntu 24.04 LTS already installed" -ForegroundColor Green
-} elseif ($ubuntuInstalled -match "Ubuntu") {
-    Write-Host "[OK]  An Ubuntu distro is installed (version unknown, may need upgrade to 24.04)" -ForegroundColor Yellow
-} else {
-    Write-Host "[INSTALL] Installing Ubuntu 24.04 LTS ..." -ForegroundColor Yellow
-    wsl --install Ubuntu-24.04 2>&1
-    Write-Host "[OK]  Ubuntu 24.04 LTS installed (first run will create your username)" -ForegroundColor Green
-}
-
-# Install Docker Engine inside WSL2
-Write-Host "[  ] Installing Docker Engine in WSL2..." -ForegroundColor DarkGray
-wsl -d Ubuntu-24.04 -e bash -c '
-    if command -v docker &>/dev/null; then
-        echo "[OK] Docker already installed in WSL2"
-    else
-        echo "[INSTALL] Installing Docker Engine..."
-        curl -fsSL https://get.docker.com | sh
-        echo "[OK] Docker Engine installed"
-    fi
-'
-
-# Add user to docker group
-wsl -d Ubuntu-24.04 -e bash -c '
-    if id -nG | grep -qw docker; then
-        echo "[OK] User already in docker group"
-    else
-        echo "[INSTALL] Adding user to docker group..."
-        sudo usermod -aG docker $USER
-        echo "[OK] Added to docker group (requires logout/relogin)"
-    fi
-'
-
-Write-Host ""
-Write-Host "[  ] Docker Engine verification (inside WSL2):" -ForegroundColor Cyan
-wsl -d Ubuntu-24.04 -e bash -c 'docker --version && echo "[OK] Docker works"'
 
 # ─────────────────────────────────────────
 # Phase 6: Verification checklist
@@ -296,32 +393,57 @@ Write-Host ""
 Write-Host "[Phase 6] Verification checklist" -ForegroundColor Cyan
 Write-Host ""
 
+Update-SessionPath
+
+# FIELD FIX: the original checks matched pinned version SUBSTRINGS
+# ("2.52", "28.3"), so any newer install reported FAIL — the first
+# live run "failed" Git 2.56, ripgrep 16 and oh-my-posh 33.4.2, all
+# correctly installed. Checks are now minimum-version comparisons;
+# $null MinVersion means "any output = present". The PowerShell 7
+# check must invoke pwsh itself — $PSVersionTable reports the
+# HOSTING shell (5.1), so the original check could never pass.
+function Get-FirstVersion {
+    param([string]$Text)
+    if ($Text -match '(\d+)\.(\d+)(?:\.(\d+))?') {
+        $patch = if ($Matches[3]) { [int]$Matches[3] } else { 0 }
+        return [version]::new([int]$Matches[1], [int]$Matches[2], $patch)
+    }
+    return $null
+}
+
 $checks = @(
-    @{ Name = "Git"; Cmd = { git --version }; MinVer = "2.52" },
-    @{ Name = "GitHub CLI"; Cmd = { gh --version }; MinVer = "gh version" },
-    @{ Name = "PowerShell 7"; Cmd = { $PSVersionTable.PSVersion.ToString() }; MinVer = "7.6" },
-    @{ Name = "RipGrep"; Cmd = { rg --version }; MinVer = "rg 15" },
-    @{ Name = "Oh-My-Posh"; Cmd = { oh-my-posh version }; MinVer = "28.3" },
-    @{ Name = "Miniconda3"; Cmd = { & $condaPath\python.exe --version }; MinVer = "3.13" },
-    @{ Name = "ruff"; Cmd = { & $condaPath\Scripts\ruff.exe --version }; MinVer = "ruff 0" },
-    @{ Name = "pre-commit"; Cmd = { & $condaPath\Scripts\pre-commit.exe --version }; MinVer = "pre-commit" },
-    @{ Name = "mypy"; Cmd = { & $condaPath\Scripts\mypy.exe --version }; MinVer = "mypy " },
-    @{ Name = "vcsh.ps1"; Cmd = { Test-Path (Join-Path $HOME ".local\bin\vcsh.ps1") }; MinVer = $true },
-    @{ Name = "Wsl2"; Cmd = { wsl --status 2>&1 -ne $null }; MinVer = $null },
-    @{ Name = "Docker (WSL2)"; Cmd = { wsl -d Ubuntu-24.04 -e bash -c 'docker --version' }; MinVer = "Docker version" }
+    @{ Name = "Git"; Cmd = { git --version }; MinVersion = [version]"2.52.0" },
+    @{ Name = "GitHub CLI"; Cmd = { gh --version }; MinVersion = $null },
+    @{ Name = "PowerShell 7"; Cmd = { pwsh --version }; MinVersion = [version]"7.0.0" },
+    @{ Name = "RipGrep"; Cmd = { rg --version }; MinVersion = [version]"15.1.0" },
+    @{ Name = "Oh-My-Posh"; Cmd = { oh-my-posh version }; MinVersion = [version]"28.3.0" },
+    @{ Name = "Miniconda3"; Cmd = { & $condaPath\python.exe --version }; MinVersion = [version]"3.13.0" },
+    @{ Name = "ruff"; Cmd = { & $condaPath\Scripts\ruff.exe --version }; MinVersion = $null },
+    @{ Name = "pre-commit"; Cmd = { & $condaPath\Scripts\pre-commit.exe --version }; MinVersion = $null },
+    @{ Name = "mypy"; Cmd = { & $condaPath\Scripts\mypy.exe --version }; MinVersion = $null },
+    @{ Name = "pylint"; Cmd = { & $condaPath\Scripts\pylint.exe --version }; MinVersion = $null },
+    @{ Name = "black"; Cmd = { & $condaPath\Scripts\black.exe --version }; MinVersion = $null },
+    @{ Name = "vcsh.ps1"; Cmd = { Test-Path (Join-Path $HOME ".local\bin\vcsh.ps1") }; MinVersion = $null }
 )
+if (-not $SkipWslDocker) {
+    $checks += @{ Name = "WSL2"; Cmd = { wsl --status }; MinVersion = $null }
+    $checks += @{ Name = "Docker (WSL2)"; Cmd = { wsl -d Ubuntu-24.04 -e bash -c 'docker --version' }; MinVersion = $null }
+}
 
 $allPass = $true
 foreach ($check in $checks) {
     try {
         $result = & $check.Cmd 2>&1 | Select-Object -First 1
-        $verMatches = $false
-        if ($check.MinVer) {
-            $verMatches = $result -match [regex]::Escape($check.MinVer)
-        } else {
-            $verMatches = $result -ne $null -and $result -ne ""
+        $pass = $false
+        if ($null -ne $result -and "$result" -ne "") {
+            if ($check.MinVersion) {
+                $found = Get-FirstVersion "$result"
+                $pass = $null -ne $found -and $found -ge $check.MinVersion
+            } else {
+                $pass = $true
+            }
         }
-        if ($verMatches) {
+        if ($pass) {
             Write-Host "[PASS] $($check.Name)" -ForegroundColor Green
         } else {
             Write-Host "[FAIL] $($check.Name) — result: $result" -ForegroundColor Red
@@ -343,5 +465,16 @@ if ($allPass) {
     Write-Host "  SOME CHECKS FAILED — review above" -ForegroundColor Yellow
     Write-Host "========================================" -ForegroundColor Yellow
 }
+
+if ($script:WingetFailures.Count -gt 0) {
+    Write-Host ""
+    Write-Host "Some winget packages failed to install: $($script:WingetFailures -join ', ')" -ForegroundColor Yellow
+    Write-Host "Machine-scope MSI packages (GitHub CLI, Node.js, WiX) fail over SSH (error 1601)" -ForegroundColor Yellow
+    Write-Host "and unelevated (error 1603). From an ELEVATED shell, run:" -ForegroundColor Yellow
+    Write-Host "    .\windows\install_msi_elevated.ps1" -ForegroundColor Yellow
+    Write-Host "to download and install the failed packages with elevation." -ForegroundColor Yellow
+}
+
 Write-Host ""
-Write-Host "[DONE] Bootstrap complete. Run: source $PROFILE to load new session." -ForegroundColor Cyan
+Write-Host "[DONE] Bootstrap complete. Open a new shell to pick up PATH and profile changes." -ForegroundColor Cyan
+try { Stop-Transcript | Out-Null } catch { }

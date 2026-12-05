@@ -1,12 +1,21 @@
-<#
+﻿<#
 .SYNOPSIS
     Bootstrap verification script — checks all 12 checklist items.
 .DESCRIPTION
     Run after bootstrap to verify all components are correctly installed.
     Outputs PASS/FAIL for each check with color coding.
+    Run it in a FRESH shell so PATH reflects the installs.
 .EXAMPLE
     .\verify.ps1
     .\verify.ps1 | Out-String | Select-String "FAIL"
+.NOTES
+    FIELD FIXES (NFORM live run, 2026-12-04/05):
+    - Patterns are ranges, not exact pins: a newer Git/ripgrep/
+      oh-my-posh than the bootstrap's minimum is a PASS, not a FAIL.
+    - The PowerShell 7 check invokes pwsh itself; $PSVersionTable in
+      a 5.1 host reports 5.1 and could never pass.
+    - The result variable is $isMatch: $matches is a PowerShell
+      automatic variable and assigning to it is a lint error.
 #>
 
 $ErrorActionPreference = "SilentlyContinue"
@@ -15,17 +24,17 @@ $FAIL = [System.ConsoleColor]::Red
 $OK = [System.ConsoleColor]::DarkGray
 
 $checks = @(
-    @{ Name = "Git"; Test = { git --version }; Pattern = "^git version 2\.(5[2-9]|[6-9])|2\.(5[2-9])" }
+    @{ Name = "Git"; Test = { git --version }; Pattern = "^git version 2\.(5[2-9]|[6-9][0-9])" }
     @{ Name = "GitHub CLI"; Test = { gh --version }; Pattern = "^gh version" }
-    @{ Name = "PowerShell 7"; Test = { $PSVersionTable.PSVersion.ToString() }; Pattern = "^7\.(6|7)" }
-    @{ Name = "RipGrep"; Test = { rg --version }; Pattern = "^rg 15\." }
-    @{ Name = "Oh-My-Posh"; Test = { oh-my-posh version }; Pattern = "28\.|29\." }
+    @{ Name = "PowerShell 7"; Test = { pwsh --version }; Pattern = "^PowerShell 7\." }
+    @{ Name = "RipGrep"; Test = { rg --version }; Pattern = "^rg (1[5-9]|[2-9][0-9])\." }
+    @{ Name = "Oh-My-Posh"; Test = { oh-my-posh version }; Pattern = "(2[8-9]|[3-9][0-9])\." }
     @{ Name = "Miniconda3"; Test = { & "$env:USERPROFILE\miniconda3\python.exe" --version }; Pattern = "^Python 3\.1[3-9]" }
     @{ Name = "ruff"; Test = { & "$env:USERPROFILE\miniconda3\Scripts\ruff.exe" --version }; Pattern = "^ruff" }
     @{ Name = "pre-commit"; Test = { & "$env:USERPROFILE\miniconda3\Scripts\pre-commit.exe" --version }; Pattern = "^pre-commit" }
     @{ Name = "mypy"; Test = { & "$env:USERPROFILE\miniconda3\Scripts\mypy.exe" --version }; Pattern = "^mypy " }
     @{ Name = "vcsh.ps1"; Test = { Test-Path "$HOME\.local\bin\vcsh.ps1" }; Pattern = $null }
-    @{ Name = "WSL2"; Test = { wsl --status 2>&1 }; Pattern = "WSL" }
+    @{ Name = "WSL2"; Test = { wsl --status }; Pattern = $null }
     @{ Name = "Docker (WSL2)"; Test = { wsl -d Ubuntu-24.04 -e bash -c 'docker --version' }; Pattern = "^Docker version" }
 )
 
@@ -43,12 +52,12 @@ foreach ($check in $checks) {
         $name = $check.Name
 
         if ($check.Pattern) {
-            $matches = $result -match $check.Pattern
+            $isMatch = $result -match $check.Pattern
         } else {
-            $matches = $result -ne $null -and $result -ne ""
+            $isMatch = $result -ne $null -and $result -ne ""
         }
 
-        if ($matches) {
+        if ($isMatch) {
             Write-Host "[PASS] $name" -ForegroundColor $PASS
         } else {
             $shortResult = if ($result.Length -gt 60) { $result.Substring(0, 60) + "..." } else { $result }
