@@ -322,6 +322,13 @@ Set-ItemProperty -Path $personalizeKey -Name AppsUseLightTheme -Value 0 -Type DW
 Set-ItemProperty -Path $personalizeKey -Name SystemUsesLightTheme -Value 0 -Type DWord
 Write-Host "[OK]  Dark mode (apps + system)" -ForegroundColor Green
 
+# Explorer: show hidden files and file extensions (desktop: Hidden=1,
+# HideFileExt=0; stock defaults hide both)
+$explorerKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"
+Set-ItemProperty -Path $explorerKey -Name Hidden -Value 1 -Type DWord
+Set-ItemProperty -Path $explorerKey -Name HideFileExt -Value 0 -Type DWord
+Write-Host "[OK]  Explorer shows hidden files and file extensions" -ForegroundColor Green
+
 # ─────────────────────────────────────────
 # Phase 5: Docker via WSL2
 # ─────────────────────────────────────────
