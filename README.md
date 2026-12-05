@@ -39,7 +39,9 @@ to `~/.local/bin` and sourced from both profiles, then the
 **llm-dotfiles** repo is cloned via vcsh (the Lemonade model
 registry, recipe options, and agent configs; the repo is private, so
 the clone needs working git credentials for GitHub and only warns
-if it cannot complete) · **5** WSL2 +
+if it cannot complete) · **4.5** Windows user preferences carried
+over from the desktop (DESKTOP-VS07P9J), approved item by item —
+currently dark mode for apps and system · **5** WSL2 +
 Ubuntu 24.04 + Docker Engine inside WSL (native Docker Desktop is
 uninstalled first) · **6** verification checklist (minimum-version
 comparisons, not pins).

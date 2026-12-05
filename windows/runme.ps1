@@ -8,6 +8,7 @@
       Phase 2  ─ Install Miniconda3
       Phase 3  ─ Install Python tools (ruff, pre-commit, mypy, pylint, black)
       Phase 4  ─ Deploy vcsh.ps1 (list, init, clone, status, commit, push)
+      Phase 4.5 ─ Windows user preferences (from the desktop, DESKTOP-VS07P9J)
       Phase 5  ─ Docker via WSL2 (uninstall native Docker Desktop → WSL2 Engine)
       Phase 6  ─ Final verification checklist
 .PARAMETER SkipWslDocker
@@ -304,6 +305,22 @@ if (Test-Path $vcshDst) {
         Write-Warning "        Check git credentials for GitHub, then run: vcsh clone https://github.com/BenGardiner/llm-dotfiles.git llm-dotfiles"
     }
 }
+
+# ─────────────────────────────────────────
+# Phase 4.5: Windows user preferences
+# ─────────────────────────────────────────
+# Preferences carried over from the user's desktop (DESKTOP-VS07P9J,
+# Windows 10), read live 2026-12-05 and approved item by item.
+# Per-user registry only — no elevation needed. Apps pick most of
+# these up on next launch; all are in force after the next logon.
+Write-Host ""
+Write-Host "[Phase 4.5] Windows user preferences" -ForegroundColor Cyan
+
+# Dark mode for apps and system (desktop: both 0; stock default is 1)
+$personalizeKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+Set-ItemProperty -Path $personalizeKey -Name AppsUseLightTheme -Value 0 -Type DWord
+Set-ItemProperty -Path $personalizeKey -Name SystemUsesLightTheme -Value 0 -Type DWord
+Write-Host "[OK]  Dark mode (apps + system)" -ForegroundColor Green
 
 # ─────────────────────────────────────────
 # Phase 5: Docker via WSL2
