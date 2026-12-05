@@ -329,6 +329,33 @@ Set-ItemProperty -Path $explorerKey -Name Hidden -Value 1 -Type DWord
 Set-ItemProperty -Path $explorerKey -Name HideFileExt -Value 0 -Type DWord
 Write-Host "[OK]  Explorer shows hidden files and file extensions" -ForegroundColor Green
 
+# Cursor scheme: Windows Inverted (large) — the desktop's exact role
+# files (the *_im.cur set in C:\Windows\Cursors) and base size 32.
+$cursorKey = "HKCU:\Control Panel\Cursors"
+$cursorScheme = [ordered]@{
+    Arrow       = "C:\WINDOWS\cursors\arrow_im.cur"
+    Help        = "C:\WINDOWS\cursors\help_im.cur"
+    AppStarting = "C:\WINDOWS\cursors\wait_im.cur"
+    Wait        = "C:\WINDOWS\cursors\busy_im.cur"
+    Crosshair   = "C:\WINDOWS\cursors\cross_im.cur"
+    IBeam       = "C:\WINDOWS\cursors\beam_im.cur"
+    NWPen       = "C:\WINDOWS\cursors\pen_im.cur"
+    No          = "C:\WINDOWS\cursors\no_im.cur"
+    SizeNS      = "C:\WINDOWS\cursors\size4_im.cur"
+    SizeWE      = "C:\WINDOWS\cursors\size3_im.cur"
+    SizeNWSE    = "C:\WINDOWS\cursors\size2_im.cur"
+    SizeNESW    = "C:\WINDOWS\cursors\size1_im.cur"
+    SizeAll     = "C:\WINDOWS\cursors\move_im.cur"
+    UpArrow     = "C:\WINDOWS\cursors\up_im.cur"
+    Hand        = "C:\WINDOWS\cursors\aero_link_im.cur"
+}
+foreach ($cursorName in $cursorScheme.Keys) {
+    Set-ItemProperty -Path $cursorKey -Name $cursorName -Value $cursorScheme[$cursorName] -Type String
+}
+Set-ItemProperty -Path $cursorKey -Name CursorBaseSize -Value 32 -Type DWord
+Set-Item -Path $cursorKey -Value "Windows Inverted (large)"
+Write-Host "[OK]  Cursor scheme: Windows Inverted (large)" -ForegroundColor Green
+
 # ─────────────────────────────────────────
 # Phase 5: Docker via WSL2
 # ─────────────────────────────────────────

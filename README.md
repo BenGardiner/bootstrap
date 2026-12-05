@@ -41,8 +41,9 @@ registry, recipe options, and agent configs; the repo is private, so
 the clone needs working git credentials for GitHub and only warns
 if it cannot complete) · **4.5** Windows user preferences carried
 over from the desktop (DESKTOP-VS07P9J), approved item by item —
-currently dark mode for apps and system, and Explorer showing
-hidden files and file extensions · **5** WSL2 +
+currently dark mode for apps and system, Explorer showing
+hidden files and file extensions, and the Windows Inverted
+(large) cursor scheme · **5** WSL2 +
 Ubuntu 24.04 + Docker Engine inside WSL (native Docker Desktop is
 uninstalled first) · **6** verification checklist (minimum-version
 comparisons, not pins).
